@@ -131,8 +131,9 @@ rsync_timeout_seconds=300
 retry_count=1
 retry_delays_seconds=60
 owner=backup:backup
-archive_recent_keep=7
-archive_monthly_keep=6
+archive_daily_keep=3
+archive_weekly_keep=4
+archive_monthly_keep=3
 min_free_space_mb=1024
 min_free_inodes=5000
 
@@ -168,8 +169,9 @@ Configuration supports one level of inheritance:
 | `retry_count` | Number of retries for transient errors |
 | `retry_delays_seconds` | Delays in seconds before retries, separated by commas |
 | `owner` | `USER:GROUP` for mirrors and new ZIP archives |
-| `archive_recent_keep` | Number of recent successful archives to retain |
-| `archive_monthly_keep` | Number of calendar months whose last archives are retained |
+| `archive_daily_keep` | Number of days with backups to retain, at least `1` |
+| `archive_weekly_keep` | Number of completed weeks with backups to retain, default `0` |
+| `archive_monthly_keep` | Number of completed months with backups to retain, at least `1` |
 | `min_free_space_mb` | Minimum free space on the destination filesystem |
 | `min_free_inodes` | Minimum free inodes on the destination filesystem |
 
@@ -308,21 +310,33 @@ then executes `rsync --dry-run --itemize-changes`. It does not:
 
 ## ZIP retention
 
-The default retention set is:
+To keep 3 daily, 4 weekly, and 3 monthly recovery points, set these values in
+`[defaults]` or override them for an individual server:
 
-```text
-The 7 most recent successful archives
-∪
-The last successful archive in each of the current and 5 preceding calendar months
+```ini
+archive_daily_keep=3
+archive_weekly_keep=4
+archive_monthly_keep=3
 ```
+
+The last successful ZIP in each selected period is kept. The daily rule includes
+today. The weekly and monthly rules consider ended periods, with weeks starting
+on Monday. Periods follow the machine's local time. Empty periods are skipped.
+A ZIP can satisfy several rules and is kept as one file. A weekly count of `0`
+disables weekly retention.
+
+When upgrading, remove `archive_recent_keep` from `[defaults]` and any server
+sections, then set the daily, weekly, and monthly counts as shown above.
 
 Automatic cleanup only handles ZIPs registered in the managed index, located in
 the expected directory, with strictly matching names, and stored as regular,
 non-symlink files. Manual files, unindexed files, other naming formats, and
 symbolic links are not deleted.
 
-Old archives are cleaned up only after a new archive is successfully verified.
-Index, sorting, or discovery errors fail closed and preserve existing files.
+After a new archive is verified and indexed, cleanup keeps it and computes the
+full retention set before deleting expired ZIPs. An error while reading the
+index, sorting, or checking candidate paths stops cleanup before deletion. A
+failed deletion leaves its index entry in place for the next run.
 
 ## Logs and state
 

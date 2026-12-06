@@ -48,7 +48,7 @@ The suite covers:
 - Retries for transient errors and stopping on permanent errors;
 - rsync mirrors, dry runs, code 24, transfer sizes, average speeds, and locale consistency;
 - ZIP creation, verification, atomic promotion, and archive indexes;
-- Retention of recent archives and the last archive of each month;
+- Daily, completed-week, and completed-month archive retention.
 - Fail-closed cleanup and monthly log maintenance;
 - State persistence, schedule slots, locking, and global timeouts;
 - Sequential processing of multiple sources/servers and failure isolation;

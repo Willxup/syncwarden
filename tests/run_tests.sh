@@ -188,8 +188,9 @@ rsync_timeout_seconds=300
 retry_count=2
 retry_delays_seconds=30,120
 owner=nobody:nogroup
-archive_recent_keep=7
-archive_monthly_keep=6
+archive_daily_keep=3
+archive_weekly_keep=4
+archive_monthly_keep=3
 min_free_space_mb=2048
 min_free_inodes=10000
 
@@ -235,7 +236,7 @@ test_parser_requires_all_external_values() {
     local -a default_keys=(
         scheduled_sync_enabled port user key_file rsync_timeout_seconds
         retry_count retry_delays_seconds
-        owner archive_recent_keep archive_monthly_keep min_free_space_mb min_free_inodes
+        owner archive_daily_keep archive_monthly_keep min_free_space_mb min_free_inodes
     )
     tmp=$(make_temp_dir)
 
@@ -265,6 +266,7 @@ test_parser_rejects_removed_pseudo_configuration() {
         'archive_required_before_sync=yes'
         'archive_verify=yes'
         'archive_monthly_pick=last'
+        'archive_recent_keep=7'
     )
     tmp=$(make_temp_dir)
 
@@ -675,12 +677,43 @@ test_public_example_uses_approved_retention_policy() {
     local content
     content=$(<"$PROJECT_DIR/example.conf")
     assert_contains 'log_retention_months=6' "$content" 'public example keeps six calendar months of managed logs'
-    assert_contains 'archive_recent_keep=7' "$content" 'public example keeps seven recent archives'
-    assert_contains 'archive_monthly_keep=6' "$content" 'public example keeps six monthly archives'
+    assert_contains $'\narchive_daily_keep=3' "$content" 'public example keeps three daily archives'
+    assert_contains $'\narchive_weekly_keep=4' "$content" 'public example keeps four completed weekly archives'
+    assert_contains $'\narchive_monthly_keep=3' "$content" 'public example keeps three completed monthly archives'
     assert_contains 'rsync_timeout_seconds=300' "$content" 'public example exposes only the rsync no-I/O timeout'
     assert_not_contains 'connect_timeout_seconds=' "$content" 'public example has no configurable SSH connect timeout'
     assert_not_contains 'io_timeout_seconds=' "$content" 'public example has no legacy rsync timeout name'
     assert_not_contains 'server_timeout_seconds=' "$content" 'public example has no shared server deadline'
+}
+
+test_parser_resolves_calendar_retention() {
+    local tmp config resolved
+    tmp=$(make_temp_dir)
+    config="$tmp/calendar.conf"
+    write_external_contract_config "$config" $'[server:x]\nhost=example.com\ndestination=/backup/x\nsource=/srv/data\narchive_weekly_keep=2\narchive_monthly_keep=5'
+
+    load_and_validate "$config" || {
+        fail 'calendar retention accepts server overrides'
+        return
+    }
+    resolved=$(print_resolved_config)
+    assert_contains 'archive_daily_keep=3' "$resolved" 'resolved configuration includes the inherited daily count'
+    assert_contains 'archive_weekly_keep=2' "$resolved" 'resolved configuration includes the server weekly count'
+    assert_contains 'archive_monthly_keep=5' "$resolved" 'resolved configuration includes the server monthly count'
+
+    write_external_contract_config "$config"
+    sed '/^archive_weekly_keep=/d' "$config" >"$tmp/without-weekly.conf"
+    load_and_validate "$tmp/without-weekly.conf" || {
+        fail 'calendar retention accepts an omitted weekly count'
+        return
+    }
+    assert_contains 'archive_weekly_keep=0' "$(print_resolved_config)" 'an omitted weekly count disables weekly retention'
+
+    replace_config_value "$config" archive_weekly_keep -1
+    assert_fails_with "'archive_weekly_keep' must be a nonnegative" 'negative weekly retention is rejected' load_and_validate "$config"
+    replace_config_value "$config" archive_weekly_keep 0
+    replace_config_value "$config" archive_daily_keep 0
+    assert_fails_with "'archive_daily_keep' must be a positive" 'daily retention requires at least one backup day' load_and_validate "$config"
 }
 
 test_public_docs_are_bilingual_and_project_shaped() {
@@ -715,6 +748,7 @@ test_public_docs_are_bilingual_and_project_shaped() {
 
 run_parser_suite() {
     test_parser_accepts_external_only_contract
+    test_parser_resolves_calendar_retention
     test_parser_requires_all_external_values
     test_parser_rejects_removed_pseudo_configuration
     test_parser_requires_server_destination_and_source
@@ -1019,14 +1053,13 @@ test_archive_basename_has_second_precision() {
     assert_eq 'data-2026-07-11_13-00-01.zip' "$actual" 'archive name includes date and second'
 }
 
-test_retention_keeps_recent_and_monthly_union_only() {
-    local tmp destination reference newest old_july old_june old_jan symlink_path
-    local custom1 custom2 custom3 custom4 index_file
+test_cleanup_only_removes_indexed_regular_archives() {
+    local tmp destination reference newest expired unindexed other_prefix symlink_path index_file
     tmp=$(make_temp_dir)
     configure_home_paths "$tmp"
     ensure_home_layout
     load_and_validate "$FIXTURE_DIR/base.conf" || {
-        fail 'retention fixture loads'
+        fail 'managed archive fixture loads'
         return
     }
     destination="$tmp/payload"
@@ -1034,50 +1067,73 @@ test_retention_keeps_recent_and_monthly_union_only() {
     index_file="$ARCHIVE_INDEX_DIR/sample-server.list"
 
     newest=$(create_indexed_archive sample-server data '2026-07-11 13:00:01 +0000' "$destination")
-    create_indexed_archive sample-server data '2026-07-11 05:00:01 +0000' "$destination" >/dev/null
-    create_indexed_archive sample-server data '2026-07-10 13:00:01 +0000' "$destination" >/dev/null
-    create_indexed_archive sample-server data '2026-07-10 05:00:01 +0000' "$destination" >/dev/null
-    create_indexed_archive sample-server data '2026-07-09 13:00:01 +0000' "$destination" >/dev/null
-    create_indexed_archive sample-server data '2026-07-09 05:00:01 +0000' "$destination" >/dev/null
-    create_indexed_archive sample-server data '2026-07-08 13:00:01 +0000' "$destination" >/dev/null
-    old_july=$(create_indexed_archive sample-server data '2026-07-08 05:00:01 +0000' "$destination")
-
-    create_indexed_archive sample-server data '2026-06-30 13:00:01 +0000' "$destination" >/dev/null
-    old_june=$(create_indexed_archive sample-server data '2026-06-01 05:00:01 +0000' "$destination")
-    create_indexed_archive sample-server data '2026-05-31 13:00:01 +0000' "$destination" >/dev/null
-    create_indexed_archive sample-server data '2026-05-01 05:00:01 +0000' "$destination" >/dev/null
-    create_indexed_archive sample-server data '2026-04-30 13:00:01 +0000' "$destination" >/dev/null
-    create_indexed_archive sample-server data '2026-03-31 13:00:01 +0000' "$destination" >/dev/null
-    create_indexed_archive sample-server data '2026-02-28 13:00:01 +0000' "$destination" >/dev/null
-    old_jan=$(create_indexed_archive sample-server data '2026-01-31 13:00:01 +0000' "$destination")
-
-    custom1="$destination/data-backup.zip"
-    custom2="$destination/data-manual-2026-07-11.zip"
-    custom3="$destination/data-2026-07-11-final.zip"
-    custom4="$destination/data-2026-07-11_13-00-02.zip"
-    printf 'manual\n' >"$custom1"
-    printf 'manual\n' >"$custom2"
-    printf 'manual\n' >"$custom3"
-    printf 'manual exact name but not indexed\n' >"$custom4"
-
-    symlink_path="$destination/data-2026-01-30_13-00-01.zip"
+    expired=$(create_indexed_archive sample-server data '2026-07-11 05:00:01 +0000' "$destination")
+    other_prefix=$(create_indexed_archive sample-server manual '2026-07-11 05:00:01 +0000' "$destination")
+    unindexed="$destination/data-2026-07-11_05-00-02.zip"
+    printf 'manual exact name but not indexed\n' >"$unindexed"
+    symlink_path="$destination/data-2026-07-11_05-00-03.zip"
     ln -s /dev/null "$symlink_path"
-    printf '%s|2026-01|sha-link|%s\n' "$(date -d '2026-01-30 13:00:01 +0000' +%s)" "$symlink_path" >>"$index_file"
+    printf '%s|2026-07|sha-link|%s\n' "$(date -d '2026-07-11 05:00:03 +0000' +%s)" "$symlink_path" >>"$index_file"
 
     reference=$(date -d '2026-07-11 14:00:00 +0000' +%s)
     cleanup_archives sample-server data "$destination" "$newest" "$reference"
 
-    assert_file_exists "$newest" 'newest recent archive is kept'
-    assert_file_not_exists "$old_july" 'older current-month archive outside recent set is deleted'
-    assert_file_not_exists "$old_june" 'non-monthly older June archive is deleted'
-    assert_file_not_exists "$old_jan" 'archive outside six calendar months is deleted'
-    assert_file_exists "$destination/data-2026-06-30_13-00-01.zip" 'last successful June archive is kept'
-    assert_file_exists "$destination/data-2026-02-28_13-00-01.zip" 'last successful February archive is kept'
-    assert_file_exists "$custom1" 'custom data-backup.zip is untouched'
-    assert_file_exists "$custom2" 'custom manual backup is untouched'
-    assert_file_exists "$custom3" 'custom final backup is untouched'
-    assert_file_exists "$custom4" 'unindexed exact-format backup is untouched'
+    assert_file_exists "$newest" 'latest daily archive is kept'
+    assert_file_not_exists "$expired" 'an expired managed archive is deleted'
+    assert_file_exists "$other_prefix" 'an indexed ZIP with a different prefix is preserved'
+    assert_file_exists "$unindexed" 'an unindexed ZIP with the expected name is preserved'
     assert_symlink_exists "$symlink_path" 'indexed symlink is never deleted'
+}
+
+test_calendar_retention_keeps_the_daily_weekly_monthly_union() {
+    local tmp destination reference newest older_today sunday third_day older_day previous_week
+    local june_month third_week fourth_week expired_week may_month march_month expired_month index
+    tmp=$(make_temp_dir)
+    configure_home_paths "$tmp/home"
+    ensure_home_layout
+    load_and_validate "$FIXTURE_DIR/base.conf" || {
+        fail 'calendar retention fixture loads'
+        return
+    }
+    destination="$tmp/payload"
+    mkdir -p "$destination"
+    SERVER_VALUES['sample-server:archive_daily_keep']=3
+    SERVER_VALUES['sample-server:archive_weekly_keep']=4
+    SERVER_VALUES['sample-server:archive_monthly_keep']=3
+
+    newest=$(create_indexed_archive sample-server data '2026-07-13 10:00:00 +0000' "$destination")
+    older_today=$(create_indexed_archive sample-server data '2026-07-13 04:00:00 +0000' "$destination")
+    sunday=$(create_indexed_archive sample-server data '2026-07-12 21:00:00 +0000' "$destination")
+    third_day=$(create_indexed_archive sample-server data '2026-07-09 18:00:00 +0000' "$destination")
+    older_day=$(create_indexed_archive sample-server data '2026-07-09 07:00:00 +0000' "$destination")
+    previous_week=$(create_indexed_archive sample-server data '2026-07-04 16:00:00 +0000' "$destination")
+    june_month=$(create_indexed_archive sample-server data '2026-06-30 16:00:00 +0000' "$destination")
+    third_week=$(create_indexed_archive sample-server data '2026-06-21 16:00:00 +0000' "$destination")
+    fourth_week=$(create_indexed_archive sample-server data '2026-06-14 16:00:00 +0000' "$destination")
+    expired_week=$(create_indexed_archive sample-server data '2026-06-07 16:00:00 +0000' "$destination")
+    may_month=$(create_indexed_archive sample-server data '2026-05-31 16:00:00 +0000' "$destination")
+    march_month=$(create_indexed_archive sample-server data '2026-03-31 16:00:00 +0000' "$destination")
+    expired_month=$(create_indexed_archive sample-server data '2026-02-28 16:00:00 +0000' "$destination")
+
+    reference=$(date -d '2026-07-13 10:00:00 +0000' +%s)
+    cleanup_archives sample-server data "$destination" "$newest" "$reference"
+    assert_eq '0' "$?" 'calendar retention completes successfully'
+    assert_file_exists "$newest" 'today contributes its latest ZIP'
+    assert_file_not_exists "$older_today" 'earlier backups from the same day expire'
+    assert_file_exists "$sunday" 'a ZIP may satisfy both daily and weekly retention'
+    assert_file_exists "$third_day" 'daily retention skips days without backups'
+    assert_file_not_exists "$older_day" 'the earlier ZIP on the third retained day expires'
+    assert_file_exists "$previous_week" 'the latest ZIP in a week spanning two months is retained'
+    assert_file_exists "$june_month" 'a ZIP retained by month survives when a different ZIP wins its week'
+    assert_file_exists "$third_week" 'weekly retention skips weeks without backups'
+    assert_file_exists "$fourth_week" 'weekly retention keeps four ended weeks excluding the current Monday'
+    assert_file_not_exists "$expired_week" 'a ZIP outside all three tiers expires'
+    assert_file_exists "$may_month" 'the second completed month is retained'
+    assert_file_exists "$march_month" 'monthly retention excludes July and skips empty April'
+    assert_file_not_exists "$expired_month" 'a fourth ended month outside the other tiers expires'
+    index="$ARCHIVE_INDEX_DIR/sample-server.list"
+    assert_eq '1' "$(grep -Fc -- "$sunday" "$index")" 'an archive shared by two tiers has a single index entry'
+    assert_not_contains "$expired_week" "$(<"$index")" 'expired archives are removed from the index'
 }
 
 test_cleanup_requires_new_verified_archive() {
@@ -1108,10 +1164,8 @@ test_cleanup_reports_delete_failure_and_preserves_index() {
     }
     destination="$tmp/payload"
     mkdir -p "$destination"
-    SERVER_VALUES['sample-server:archive_recent_keep']='1'
-    SERVER_VALUES['sample-server:archive_monthly_keep']='1'
     newest=$(create_indexed_archive sample-server data '2026-07-11 13:00:01 +0000' "$destination")
-    old=$(create_indexed_archive sample-server data '2026-05-01 05:00:01 +0000' "$destination")
+    old=$(create_indexed_archive sample-server data '2026-07-11 05:00:01 +0000' "$destination")
     reference=$(date -d '2026-07-11 14:00:00 +0000' +%s)
     RM_BIN="$TEST_DIR/fakes/rm"
     FAKE_RM_MODE=fail
@@ -1138,10 +1192,8 @@ test_cleanup_sort_failure_deletes_nothing() {
     }
     destination="$tmp/payload"
     mkdir -p "$destination"
-    SERVER_VALUES['sample-server:archive_recent_keep']='1'
-    SERVER_VALUES['sample-server:archive_monthly_keep']='1'
     newest=$(create_indexed_archive sample-server data '2026-07-11 13:00:01 +0000' "$destination")
-    old=$(create_indexed_archive sample-server data '2026-01-01 05:00:01 +0000' "$destination")
+    old=$(create_indexed_archive sample-server data '2026-07-11 05:00:01 +0000' "$destination")
     before=$(<"$ARCHIVE_INDEX_DIR/sample-server.list")
     reference=$(date -d '2026-07-11 14:00:00 +0000' +%s)
 
@@ -1152,6 +1204,45 @@ test_cleanup_sort_failure_deletes_nothing() {
     assert_file_exists "$newest" 'sort failure preserves newest archive'
     assert_file_exists "$old" 'sort failure preserves old archive'
     assert_eq "$before" "$after" 'sort failure preserves the original index'
+}
+
+test_cleanup_path_check_failure_deletes_nothing() {
+    local tmp destination newest older expired reference rc before index
+    tmp=$(make_temp_dir)
+    configure_home_paths "$tmp/home"
+    ensure_home_layout
+    load_and_validate "$FIXTURE_DIR/base.conf" || {
+        fail 'path-check retention fixture loads'
+        return
+    }
+    destination="$tmp/payload"
+    mkdir -p "$destination/nested"
+    SERVER_VALUES['sample-server:archive_daily_keep']=2
+    SERVER_VALUES['sample-server:archive_monthly_keep']=1
+    newest=$(create_indexed_archive sample-server data '2026-07-13 10:00:00 +0000' "$destination")
+    older=$(create_indexed_archive sample-server data '2026-07-12 09:00:00 +0000' "$destination/nested/..")
+    expired=$(create_indexed_archive sample-server data '2026-07-10 08:00:00 +0000' "$destination")
+    reference=$(date -d '2026-07-13 10:00:00 +0000' +%s)
+    index="$ARCHIVE_INDEX_DIR/sample-server.list"
+    before=$(<"$index")
+
+    (
+        canonical_path() {
+            if [[ "$1" == "$destination/nested/.." && ! -e "$tmp/path-check-failed" ]]; then
+                : >"$tmp/path-check-failed"
+                return 1
+            fi
+            readlink -m -- "$1"
+        }
+        cleanup_archives sample-server data "$destination" "$newest" "$reference"
+    ) >/dev/null 2>&1
+    rc=$?
+    assert_eq '1' "$rc" 'a transient path-check failure stops cleanup'
+    assert_file_exists "$tmp/path-check-failed" 'the candidate path check reached the simulated failure'
+    assert_file_exists "$newest" 'the new verified ZIP remains on disk'
+    assert_file_exists "$older" 'a candidate with a transient path error remains on disk'
+    assert_file_exists "$expired" 'other old ZIPs are not deleted after a path error'
+    assert_eq "$before" "$(<"$index")" 'the original index survives a path-check error'
 }
 
 test_cleanup_malformed_index_deletes_nothing() {
@@ -1165,11 +1256,9 @@ test_cleanup_malformed_index_deletes_nothing() {
     }
     destination="$tmp/payload"
     mkdir -p "$destination"
-    SERVER_VALUES['sample-server:archive_recent_keep']='1'
-    SERVER_VALUES['sample-server:archive_monthly_keep']='1'
     newest=$(create_indexed_archive sample-server data '2026-07-11 13:00:01 +0000' "$destination")
-    old=$(create_indexed_archive sample-server data '2026-01-01 05:00:01 +0000' "$destination")
-    printf 'bogus|2026-01|sha-bogus|%s\n' "$old" >>"$ARCHIVE_INDEX_DIR/sample-server.list"
+    old=$(create_indexed_archive sample-server data '2026-07-11 05:00:01 +0000' "$destination")
+    printf 'bogus|2026-07|sha-bogus|%s\n' "$old" >>"$ARCHIVE_INDEX_DIR/sample-server.list"
     before=$(<"$ARCHIVE_INDEX_DIR/sample-server.list")
     reference=$(date -d '2026-07-11 14:00:00 +0000' +%s)
 
@@ -1193,24 +1282,25 @@ test_duplicate_index_path_counts_once() {
     }
     destination="$tmp/payload"
     mkdir -p "$destination"
-    SERVER_VALUES['sample-server:archive_recent_keep']='2'
-    SERVER_VALUES['sample-server:archive_monthly_keep']='1'
+    SERVER_VALUES['sample-server:archive_daily_keep']=2
     newest=$(create_indexed_archive sample-server data '2026-07-11 13:00:01 +0000' "$destination")
-    second=$(create_indexed_archive sample-server data '2026-07-11 12:00:01 +0000' "$destination")
+    second=$(create_indexed_archive sample-server data '2026-07-10 12:00:01 +0000' "$destination")
     newest_line=$(sed -n '1p' "$ARCHIVE_INDEX_DIR/sample-server.list")
     printf '%s\n' "$newest_line" >>"$ARCHIVE_INDEX_DIR/sample-server.list"
     reference=$(date -d '2026-07-11 14:00:00 +0000' +%s)
 
     cleanup_archives sample-server data "$destination" "$newest" "$reference" >/dev/null 2>&1
-    assert_file_exists "$second" 'duplicate newest path consumes only one recent slot'
+    assert_file_exists "$second" 'duplicate newest path consumes only one daily slot'
 }
 
 run_retention_suite() {
     test_archive_basename_has_second_precision
-    test_retention_keeps_recent_and_monthly_union_only
+    test_cleanup_only_removes_indexed_regular_archives
+    test_calendar_retention_keeps_the_daily_weekly_monthly_union
     test_cleanup_requires_new_verified_archive
     test_cleanup_reports_delete_failure_and_preserves_index
     test_cleanup_sort_failure_deletes_nothing
+    test_cleanup_path_check_failure_deletes_nothing
     test_cleanup_malformed_index_deletes_nothing
     test_duplicate_index_path_counts_once
 }
@@ -3645,7 +3735,7 @@ test_archive_cleanup_failure_logs_are_language_independent() {
     destination="$tmp/payload"
     mkdir -p "$destination/data"
     printf 'mirror payload\n' >"$destination/data/file.txt"
-    old_epoch=$(date -d '2026-05-01 05:00:01 +0000' +%s)
+    old_epoch=$(date -d '2026-07-11 05:00:01 +0000' +%s)
     new_epoch=$(date -d '2026-07-11 13:00:01 +0000' +%s)
     old_path="$destination/$(archive_basename data "$old_epoch")"
     new_path="$destination/$(archive_basename data "$new_epoch")"
@@ -3656,9 +3746,7 @@ test_archive_cleanup_failure_logs_are_language_independent() {
             wall_now_epoch() { printf '%s\n' "$new_epoch"; }
             prepare_archive_test "$tmp/$language/home" "$destination"
             SERVER_SOURCES['sample-server:0']='/srv/data'
-            SERVER_VALUES['sample-server:archive_recent_keep']=1
-            SERVER_VALUES['sample-server:archive_monthly_keep']=1
-            create_indexed_archive sample-server data '2026-05-01 05:00:01 +0000' "$destination" >/dev/null
+            create_indexed_archive sample-server data '2026-07-11 05:00:01 +0000' "$destination" >/dev/null
             CHOWN_BIN=true
             RM_BIN="$TEST_DIR/fakes/rm"
             export FAKE_RM_MODE=fail FAKE_ZIP_MODE=success

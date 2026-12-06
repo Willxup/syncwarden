@@ -124,8 +124,9 @@ rsync_timeout_seconds=300
 retry_count=1
 retry_delays_seconds=60
 owner=backup:backup
-archive_recent_keep=7
-archive_monthly_keep=6
+archive_daily_keep=3
+archive_weekly_keep=4
+archive_monthly_keep=3
 min_free_space_mb=1024
 min_free_inodes=5000
 
@@ -161,8 +162,9 @@ source=/srv/example-data
 | `retry_count` | 瞬时错误重试次数 |
 | `retry_delays_seconds` | 各次重试前等待秒数，用逗号分隔 |
 | `owner` | 镜像和新 ZIP 使用的 `用户:组` |
-| `archive_recent_keep` | 保留的最近成功归档数量 |
-| `archive_monthly_keep` | 保留月末归档的自然月数量 |
+| `archive_daily_keep` | 保留有备份的自然日数，至少为 `1` |
+| `archive_weekly_keep` | 保留有备份且已结束的自然周数，默认为 `0` |
+| `archive_monthly_keep` | 保留有备份且已结束的自然月数，至少为 `1` |
 | `min_free_space_mb` | 目标文件系统最小可用空间 |
 | `min_free_inodes` | 目标文件系统最小可用 inode 数量 |
 
@@ -290,19 +292,28 @@ dry-run 会执行配置、私钥、容量、SSH 和远程 source 预检，并运
 
 ## ZIP 保留策略
 
-默认保留集合是：
+如需同时保留 3 份日档、4 份周档和 3 份月档，在 `[defaults]` 中设置以下值，
+也可以按服务器覆盖。
 
-```text
-最近 7 份成功归档
-∪
-当前自然月及之前 5 个自然月中，每月最后一份成功归档
+```ini
+archive_daily_keep=3
+archive_weekly_keep=4
+archive_monthly_keep=3
 ```
+
+每个选中的周期保留最后一份成功 ZIP。日档含当天，周档只选已结束的自然周，
+周一开周。月档只选已结束的自然月。按运行机器的本地时间计算，空周期跳过。
+同一 ZIP 可以同时满足多条规则，磁盘上只保留一份。周档设为 `0` 可关闭。
+
+升级时，从 `[defaults]` 和各服务器分节中移除 `archive_recent_keep`，再按上例填写
+日、周、月保留份数。
 
 自动清理只处理已经登记在受管索引中、位于预期目录、名称严格匹配且为普通
 非符号链接文件的 ZIP。人工文件、未索引文件、不同命名格式和符号链接不会被删除。
 
-只有新归档成功验证后才会清理旧归档。索引、排序或扫描异常时会 fail-closed，
-保留旧文件。
+新 ZIP 验证并登记后，清理会保护本轮 ZIP，算完全部保留名单再删除过期文件。
+读取索引、排序或检查候选路径出错时，本轮停止删除。单个 ZIP 删除失败时保留对应
+索引，下轮重试。
 
 ## 日志与状态
 
