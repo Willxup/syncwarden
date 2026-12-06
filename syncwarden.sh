@@ -153,7 +153,8 @@ ui_printf() {
             '  Change Complete : %s\n') format='  变化统计完成    : %s\n' ;;
             '[OK] %-20s archive=%-20s sync=%-8s duration=%s') format='[完成] %-20s 归档=%-20s 同步=%-8s 耗时=%s' ;;
             '[OK] %-20s archive=%-20s sync=%-8s transferred=%s avg_speed=%s changes=%s created=%s updated=%s deleted=%s attempts=%s complete=%s duration=%s') format='[完成] %-20s 归档=%-20s 同步=%-8s 传输量=%s 平均速度=%s 变化=%s 新增=%s 更新=%s 删除=%s 尝试次数=%s 完成=%s 耗时=%s' ;;
-            '[OK] %-20s source=%-20s archive=%s changes=not_applicable created=not_applicable updated=not_applicable deleted=not_applicable attempts=0 complete=not_applicable') format='[完成] %-20s 数据源=%-20s 归档=%s 变化=不适用 (not_applicable) 新增=不适用 (not_applicable) 更新=不适用 (not_applicable) 删除=不适用 (not_applicable) 尝试次数=0 完成=不适用 (not_applicable)' ;;
+            'source=%-20s ') format='数据源=%-20s ' ;;
+            '[OK] %-20s %sarchive=%s changes=not_applicable created=not_applicable updated=not_applicable deleted=not_applicable attempts=0 complete=not_applicable') format='[完成] %-20s %s归档=%s 变化=不适用 (not_applicable) 新增=不适用 (not_applicable) 更新=不适用 (not_applicable) 删除=不适用 (not_applicable) 尝试次数=0 完成=不适用 (not_applicable)' ;;
             '  Time     : %s\n  Run ID   : %s\n  Mode     : %s\n--------------------------------------------------------------------------------\n%s--------------------------------------------------------------------------------\nSUMMARY\n  Success  : %d\n  Warning  : %d\n  Failed   : %d\n  Duration : %s') format='  时间     : %s\n  运行 ID  : %s\n  模式     : %s\n--------------------------------------------------------------------------------\n%s--------------------------------------------------------------------------------\n汇总\n  成功     : %d\n  警告     : %d\n  失败     : %d\n  耗时     : %s' ;;
             '  Time     : %s\n  Run ID   : %s\n  Mode     : ARCHIVE_ONLY\n--------------------------------------------------------------------------------\n%s--------------------------------------------------------------------------------\nSUMMARY\n  Status   : %s\n  Duration : %s') format='  时间     : %s\n  运行 ID  : %s\n  模式     : 仅归档 (ARCHIVE_ONLY)\n--------------------------------------------------------------------------------\n%s--------------------------------------------------------------------------------\n汇总\n  状态     : %s\n  耗时     : %s' ;;
             '\n  Log Maintenance : WARNING') format='\n  日志维护        : 警告 (WARNING)' ;;
@@ -1136,13 +1137,19 @@ print_status() {
 archive_basename() {
     local local_name=$1
     local epoch=$2
-    printf '%s-%s.zip\n' "$local_name" "$(date -d "@$epoch" +%Y-%m-%d_%H-%M-%S)"
+    local suffix=${3:-.zip}
+    printf '%s-%s%s\n' "$local_name" "$(date -d "@$epoch" +%Y-%m-%d_%H-%M-%S)" "$suffix"
 }
 
 archive_name_matches() {
-    local local_name=$1
+    local name_scope=$1
     local basename=$2
-    [[ "$basename" == "$local_name"-[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]_[0-9][0-9]-[0-9][0-9]-[0-9][0-9].zip ]]
+    local prefix=${name_scope%%:*} suffix='.zip'
+    # Source and server names cannot contain a colon, so it can delimit a ZIP suffix.
+    if [[ "$name_scope" == *:* ]]; then
+        suffix=${name_scope#*:}
+    fi
+    [[ "$basename" == "$prefix"-[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]_[0-9][0-9]-[0-9][0-9]-[0-9][0-9]"$suffix" ]]
 }
 
 canonical_path() {
@@ -1393,7 +1400,7 @@ cleanup_archives() {
         if run_with_timeout "$LOCAL_COMMAND_TIMEOUT_SECONDS" "$RM_BIN" -f -- "$path"; then
             :
         else
-            # archive_source captures this diagnostic as persisted RAW OUTPUT.
+            # Archive commands capture this diagnostic as persisted RAW OUTPUT.
             # Keep it canonical; the terminal summary is localized separately.
             printf 'warning: failed to remove managed archive: %s\n' "$path" >&2
             delete_failed=1
@@ -1572,29 +1579,40 @@ check_destination_capacity() {
     return 0
 }
 
-archive_source() {
+archive_server() {
     local id=$1
-    local source_spec=$2
-    local remote local_name destination local_path epoch basename final_path temp_path output_file
+    local spec local_name destination archive_prefix=$id suffix='.server.zip' mirror_count
+    local epoch basename final_path temp_path output_file
     local owner sha256 sha256_output rc collision_count=0
+    local -a sources=() mirror_names=()
 
     LAST_ARCHIVE_STATUS=''
     LAST_ARCHIVE_PATH=''
     LAST_COMMAND_OUTPUT=''
+    LAST_SOURCE_NAME=''
 
-    remote=$source_spec
-    local_name=$(source_local_name "$remote") || return 1
-    LAST_SOURCE_NAME=$local_name
     destination=$(resolved_destination "$id")
-    local_path="${destination%/}/$local_name"
-
-    if ! ensure_safe_target_path "$id" "$local_name"; then
-        ui_printf 'archive error: unsafe destination path for %s/%s\n' "$id" "$local_name" >&2
-        LAST_ARCHIVE_STATUS='FAILED_UNSAFE_DESTINATION'
-        return 1
+    get_server_sources "$id" sources
+    for spec in "${sources[@]}"; do
+        local_name=$(source_local_name "$spec") || return 1
+        if ! ensure_safe_target_path "$id" "$local_name"; then
+            ui_printf 'archive error: unsafe destination path for %s/%s\n' "$id" "$local_name" >&2
+            LAST_SOURCE_NAME=$local_name
+            LAST_ARCHIVE_STATUS='FAILED_UNSAFE_DESTINATION'
+            return 1
+        fi
+        if [[ -d "${destination%/}/$local_name" ]]; then
+            mirror_names+=("$local_name")
+        fi
+    done
+    if (( ${#sources[@]} == 1 )); then
+        archive_prefix=$local_name
+        suffix='.zip'
+        LAST_SOURCE_NAME=$local_name
     fi
 
-    if [[ ! -d "$local_path" ]]; then
+    mirror_count=${#mirror_names[@]}
+    if (( mirror_count == 0 )); then
         LAST_ARCHIVE_STATUS='SKIPPED_NO_MIRROR'
         return 0
     fi
@@ -1606,20 +1624,20 @@ archive_source() {
 
     epoch=$(archive_now_epoch)
     while :; do
-        basename=$(archive_basename "$local_name" "$epoch")
+        basename=$(archive_basename "$archive_prefix" "$epoch" "$suffix")
         final_path="${destination%/}/$basename"
         [[ ! -e "$final_path" && ! -L "$final_path" ]] && break
         epoch=$((epoch + 1))
         collision_count=$((collision_count + 1))
         if (( collision_count > 3600 )); then
-            ui_printf 'archive error: unable to find a unique timestamp name for %s\n' "$local_name" >&2
+            ui_printf 'archive error: unable to find a unique timestamp name for %s\n' "$archive_prefix" >&2
             LAST_ARCHIVE_STATUS='FAILED_NAME_COLLISION'
             return 1
         fi
     done
 
     temp_path="${destination%/}/.${basename%.zip}.part.zip"
-    make_temp_file output_file "$TMP_DIR/archive.${id}.${local_name}.XXXXXX" || {
+    make_temp_file output_file "$TMP_DIR/archive.${id}.XXXXXX" || {
         LAST_ARCHIVE_STATUS='FAILED_TEMP_OUTPUT'
         return 1
     }
@@ -1629,7 +1647,8 @@ archive_source() {
 
     (
         cd -- "$destination" || exit 1
-        run_with_timeout "$ARCHIVE_CREATE_TIMEOUT_SECONDS" "$ZIP_BIN" -r -y -q "$temp_path" "$local_name"
+        run_with_timeout "$((ARCHIVE_CREATE_TIMEOUT_SECONDS * mirror_count))" \
+            "$ZIP_BIN" -r -y -q -MM "$temp_path" "${mirror_names[@]}"
     ) >"$output_file" 2>&1
     rc=$?
     if (( rc != 0 )); then
@@ -1638,7 +1657,7 @@ archive_source() {
         return 1
     fi
 
-    run_with_timeout "$ARCHIVE_VERIFY_TIMEOUT_SECONDS" "$ZIP_BIN" -T "$temp_path" >>"$output_file" 2>&1
+    run_with_timeout "$((ARCHIVE_VERIFY_TIMEOUT_SECONDS * mirror_count))" "$ZIP_BIN" -T "$temp_path" >>"$output_file" 2>&1
     rc=$?
     if (( rc != 0 )); then
         discard_temp_file "$temp_path"
@@ -1646,7 +1665,7 @@ archive_source() {
         return 1
     fi
 
-    sha256_output=$(run_with_timeout "$ARCHIVE_CHECKSUM_TIMEOUT_SECONDS" "$SHA256_BIN" "$temp_path" 2>>"$output_file")
+    sha256_output=$(run_with_timeout "$((ARCHIVE_CHECKSUM_TIMEOUT_SECONDS * mirror_count))" "$SHA256_BIN" "$temp_path" 2>>"$output_file")
     rc=$?
     if (( rc != 0 )); then
         discard_temp_file "$temp_path"
@@ -1697,7 +1716,7 @@ archive_source() {
             LAST_ARCHIVE_STATUS='FAILED_NAME_COLLISION'
             return 1
         fi
-        final_path="${destination%/}/$(archive_basename "$local_name" "$epoch")"
+        final_path="${destination%/}/$(archive_basename "$archive_prefix" "$epoch" "$suffix")"
     done
     [[ -f "$final_path" && ! -L "$final_path" ]] || {
         LAST_ARCHIVE_STATUS='FAILED_PROMOTE'
@@ -1705,12 +1724,12 @@ archive_source() {
     }
     unregister_temp_file "$temp_path"
 
-    if ! record_archive "$id" "$local_name" "$epoch" "$sha256" "$final_path"; then
+    if ! record_archive "$id" "$archive_prefix" "$epoch" "$sha256" "$final_path"; then
         LAST_ARCHIVE_STATUS='FAILED_INDEX'
         return 1
     fi
 
-    if ! cleanup_archives "$id" "$local_name" "$destination" "$final_path" "$epoch" >>"$output_file" 2>&1; then
+    if ! cleanup_archives "$id" "$archive_prefix:$suffix" "$destination" "$final_path" "$epoch" >>"$output_file" 2>&1; then
         LAST_ARCHIVE_STATUS='WARNING_CLEANUP'
         LAST_ARCHIVE_PATH=$final_path
         return 2
@@ -2636,43 +2655,33 @@ run_server() {
     if (( dry_run == 1 )); then
         archive_summary='DRY_RUN_NO_ARCHIVE'
     else
-        archive_summary='SUCCESS'
-        for spec in "${sources[@]}"; do
-            archive_source "$id" "$spec"
-            rc=$?
-            case "$rc" in
-                0)
-                    if [[ "$LAST_ARCHIVE_STATUS" == 'SKIPPED_NO_MIRROR' ]]; then
-                        archive_summary='SKIPPED_NO_MIRROR'
-                    fi
-                    ;;
-                2)
-                    server_rc=2
-                    archive_summary=$LAST_ARCHIVE_STATUS
-                    reason=$LAST_ARCHIVE_STATUS
-                    build_failure_body "$id" "$mode" 'ARCHIVE_CLEANUP' "$reason" 2 1 "${LAST_COMMAND_OUTPUT:-}" "$LAST_SOURCE_NAME"
-                    failure_parts+="$FAILURE_BODY_RESULT"$'\n'
-                    failure_display_parts+="$FAILURE_DISPLAY_RESULT"$'\n'
-                    ;;
-                *)
-                    archive_summary=${LAST_ARCHIVE_STATUS:-FAILED_ARCHIVE}
-                    reason=$archive_summary
-                    build_failure_body "$id" "$mode" 'ARCHIVE' "$reason" 1 1 "${LAST_COMMAND_OUTPUT:-}" "$LAST_SOURCE_NAME"
-                    failure_parts+="$FAILURE_BODY_RESULT"$'\n'
-                    failure_display_parts+="$FAILURE_DISPLAY_RESULT"$'\n'
-                    SERVER_ARCHIVE_SUMMARY=$archive_summary
-                    SERVER_FAILURE_BODY=${failure_parts%$'\n'}
-                    SERVER_FAILURE_DISPLAY_BODY=${failure_display_parts%$'\n'}
-                    finalize_server_change_stats
-                    attach_server_change_summary
-                    SERVER_STATUS='FAILED'
-                    SERVER_REASON=$reason
-                    duration=$(( $(wall_now_epoch) - started ))
-                    persist_server_status "$id" FAILED "$mode" "$reason" 1 "$duration" || return 1
-                    return 1
-                    ;;
-            esac
-        done
+        archive_server "$id"
+        rc=$?
+        archive_summary=${LAST_ARCHIVE_STATUS:-FAILED_ARCHIVE}
+        case "$rc" in
+            0) ;;
+            2)
+                server_rc=2
+                reason=$archive_summary
+                build_failure_body "$id" "$mode" 'ARCHIVE_CLEANUP' "$reason" 2 1 "${LAST_COMMAND_OUTPUT:-}" "$LAST_SOURCE_NAME"
+                failure_parts+="$FAILURE_BODY_RESULT"$'\n'
+                failure_display_parts+="$FAILURE_DISPLAY_RESULT"$'\n'
+                ;;
+            *)
+                reason=$archive_summary
+                build_failure_body "$id" "$mode" 'ARCHIVE' "$reason" 1 1 "${LAST_COMMAND_OUTPUT:-}" "$LAST_SOURCE_NAME"
+                SERVER_ARCHIVE_SUMMARY=$archive_summary
+                SERVER_FAILURE_BODY=$FAILURE_BODY_RESULT
+                SERVER_FAILURE_DISPLAY_BODY=$FAILURE_DISPLAY_RESULT
+                finalize_server_change_stats
+                attach_server_change_summary
+                SERVER_STATUS='FAILED'
+                SERVER_REASON=$reason
+                duration=$(( $(wall_now_epoch) - started ))
+                persist_server_status "$id" FAILED "$mode" "$reason" 1 "$duration" || return 1
+                return 1
+                ;;
+        esac
     fi
 
     SERVER_ARCHIVE_SUMMARY=$archive_summary
@@ -2910,46 +2919,45 @@ scheduled_server_ids() {
 
 run_archive_only() {
     local id=$1
-    local started spec local_name rc overall=0 duration name status='SUCCESS' reason='SUCCESS'
+    local started rc overall=0 duration name status='SUCCESS' reason='SUCCESS'
     local success_lines='' success_display_lines='' failure_body='' title summary_body summary_display_body summary_time persistence_failed=0
+    local source_field='' source_display_field=''
+    local success_format='[OK] %-20s %sarchive=%s changes=not_applicable created=not_applicable updated=not_applicable deleted=not_applicable attempts=0 complete=not_applicable'
     local maintenance_rc maintenance_body run_log_epoch
-    local -a sources=()
     RUN_ID=${SYNCWARDEN_RUN_ID:-$(new_run_id)}
     run_log_epoch=$(log_reference_epoch) || return 1
     refresh_log_paths "$run_log_epoch" || return 1
     started=$(wall_now_epoch)
     name=$(resolve_value "$id" name)
-    get_server_sources "$id" sources
     reset_server_change_stats
     SERVER_CHANGE_STATE='not_applicable'
     SERVER_CHANGE_COMPLETE='not_applicable'
-    for spec in "${sources[@]}"; do
-        local_name=$(source_local_name "$spec") || local_name='unknown'
-        archive_source "$id" "$spec"
-        rc=$?
-        case "$rc" in
-            0)
-                success_lines+="$(printf '[OK] %-20s source=%-20s archive=%s changes=not_applicable created=not_applicable updated=not_applicable deleted=not_applicable attempts=0 complete=not_applicable' "$name" "$local_name" "$LAST_ARCHIVE_STATUS")"$'\n'
-                success_display_lines+="$(ui_printf '[OK] %-20s source=%-20s archive=%s changes=not_applicable created=not_applicable updated=not_applicable deleted=not_applicable attempts=0 complete=not_applicable' "$name" "$local_name" "$(ui_code "$LAST_ARCHIVE_STATUS")")"$'\n'
-                ;;
-            2)
-                if (( overall == 0 )); then
-                    overall=2
-                    status='WARNING'
-                    reason=$LAST_ARCHIVE_STATUS
-                fi
-                build_failure_body "$id" ARCHIVE_ONLY ARCHIVE_CLEANUP "$LAST_ARCHIVE_STATUS" 2 1 "${LAST_COMMAND_OUTPUT:-}" "$LAST_SOURCE_NAME"
-                failure_body+="$FAILURE_BODY_RESULT"$'\n'
-                ;;
-            *)
-                overall=1
-                status='FAILED'
-                reason=${LAST_ARCHIVE_STATUS:-FAILED_ARCHIVE}
-                build_failure_body "$id" ARCHIVE_ONLY ARCHIVE "$reason" 1 1 "${LAST_COMMAND_OUTPUT:-}" "$LAST_SOURCE_NAME"
-                failure_body+="$FAILURE_BODY_RESULT"$'\n'
-                ;;
-        esac
-    done
+    archive_server "$id"
+    rc=$?
+    case "$rc" in
+        0)
+            if [[ -n "$LAST_SOURCE_NAME" ]]; then
+                source_field=$(printf 'source=%-20s ' "$LAST_SOURCE_NAME")
+                source_display_field=$(ui_printf 'source=%-20s ' "$LAST_SOURCE_NAME")
+            fi
+            success_lines="$(printf "$success_format" "$name" "$source_field" "$LAST_ARCHIVE_STATUS")"$'\n'
+            success_display_lines="$(ui_printf "$success_format" "$name" "$source_display_field" "$(ui_code "$LAST_ARCHIVE_STATUS")")"$'\n'
+            ;;
+        2)
+            overall=2
+            status='WARNING'
+            reason=$LAST_ARCHIVE_STATUS
+            build_failure_body "$id" ARCHIVE_ONLY ARCHIVE_CLEANUP "$reason" 2 1 "${LAST_COMMAND_OUTPUT:-}" "$LAST_SOURCE_NAME"
+            failure_body=$FAILURE_BODY_RESULT
+            ;;
+        *)
+            overall=1
+            status='FAILED'
+            reason=${LAST_ARCHIVE_STATUS:-FAILED_ARCHIVE}
+            build_failure_body "$id" ARCHIVE_ONLY ARCHIVE "$reason" 1 1 "${LAST_COMMAND_OUTPUT:-}" "$LAST_SOURCE_NAME"
+            failure_body=$FAILURE_BODY_RESULT
+            ;;
+    esac
 
     duration=$(( $(wall_now_epoch) - started ))
     summary_time=$(timestamp_now)
@@ -2959,7 +2967,6 @@ run_archive_only() {
         "$summary_time" "$RUN_ID" "$success_display_lines" "$(ui_code "$status")" "$(format_duration "$duration")")
     append_log_block "$SUCCESS_LOG" 'ARCHIVE ONLY' "$summary_body" || persistence_failed=1
     if [[ -n "$failure_body" ]]; then
-        failure_body=${failure_body%$'\n'}
         failure_body+=$'\n'"$(render_server_change_summary)"
         title=$([[ "$overall" -eq 2 ]] && printf 'WARNING - %s' "$name" || printf 'FAILURE - %s' "$name")
         append_log_block "$FAILURE_LOG" "$title" "$failure_body" || persistence_failed=1

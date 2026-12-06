@@ -194,6 +194,12 @@ also set:
 Mirrors and ZIP archives live in each server's `destination`, outside the control
 directory.
 
+Each backup creates one ZIP per server for all existing configured mirrors. A
+server with multiple sources uses `<server-id>-<timestamp>.server.zip`, with each
+mirror in its own top-level directory. A server with one source uses
+`<source-name>-<timestamp>.zip`. For a multi-source server, automatic rotation
+covers the combined ZIPs. Earlier split ZIPs remain available for recovery.
+
 ## Commands
 
 | Command | Purpose |
