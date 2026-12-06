@@ -69,6 +69,7 @@ ui_printf() {
             "server '%s': invalid port '%s'") format="服务器 '%s'：端口无效：'%s'" ;;
             "server '%s': 'scheduled_sync_enabled' must be yes or no") format="服务器 '%s'：scheduled_sync_enabled 必须为 yes 或 no" ;;
             "server '%s': '%s' must be a positive decimal integer") format="服务器 '%s'：'%s' 必须为正十进制整数" ;;
+            "server '%s': '%s' must be a nonnegative decimal integer in range") format="服务器 '%s'：'%s' 必须为范围内的非负十进制整数" ;;
             "server '%s': retry_count must be a nonnegative decimal integer") format="服务器 '%s'：retry_count 必须为非负十进制整数" ;;
             "server '%s': retry delays count is shorter than retry_count") format="服务器 '%s'：重试等待时间的数量少于 retry_count" ;;
             "server '%s': retry delays must be nonnegative decimal integers") format="服务器 '%s'：重试等待时间必须为非负十进制整数" ;;
@@ -367,7 +368,7 @@ config_error() {
 reset_config() {
     LAST_CONFIG_ERROR=''
     GLOBAL=()
-    DEFAULTS=()
+    DEFAULTS=([archive_weekly_keep]=0)
     SERVER_VALUES=()
     SERVER_SOURCE_COUNT=()
     SERVER_SOURCES=()
@@ -389,14 +390,14 @@ is_allowed_key() {
     case "$section" in
         defaults)
             case "$key" in
-                scheduled_sync_enabled|port|user|key_file|rsync_timeout_seconds|retry_count|retry_delays_seconds|owner|archive_recent_keep|archive_monthly_keep|min_free_space_mb|min_free_inodes)
+                scheduled_sync_enabled|port|user|key_file|rsync_timeout_seconds|retry_count|retry_delays_seconds|owner|archive_daily_keep|archive_weekly_keep|archive_monthly_keep|min_free_space_mb|min_free_inodes)
                     return 0
                     ;;
             esac
             ;;
         server)
             case "$key" in
-                host|name|scheduled_sync_enabled|port|user|key_file|rsync_timeout_seconds|retry_count|retry_delays_seconds|source|destination|owner|archive_recent_keep|archive_monthly_keep|min_free_space_mb|min_free_inodes)
+                host|name|scheduled_sync_enabled|port|user|key_file|rsync_timeout_seconds|retry_count|retry_delays_seconds|source|destination|owner|archive_daily_keep|archive_weekly_keep|archive_monthly_keep|min_free_space_mb|min_free_inodes)
                     return 0
                     ;;
             esac
@@ -627,7 +628,7 @@ validate_required_config() {
     local -a default_keys=(
         scheduled_sync_enabled port user key_file rsync_timeout_seconds
         retry_count retry_delays_seconds
-        owner archive_recent_keep archive_monthly_keep min_free_space_mb min_free_inodes
+        owner archive_daily_keep archive_monthly_keep min_free_space_mb min_free_inodes
     )
 
     for key in "${global_keys[@]}"; do
@@ -704,13 +705,20 @@ validate_config() {
             return 1
         }
 
-        for key in rsync_timeout_seconds archive_recent_keep archive_monthly_keep min_free_space_mb min_free_inodes; do
+        for key in rsync_timeout_seconds archive_daily_keep archive_monthly_keep min_free_space_mb min_free_inodes; do
             value=$(resolve_value "$id" "$key")
             is_positive_integer "$value" || {
                 config_error "server '%s': '%s' must be a positive decimal integer" "$id" "$key"
                 return 1
             }
         done
+
+        value=$(resolve_value "$id" archive_weekly_keep)
+        is_nonnegative_integer "$value" && [[ "$value" == "$((10#$value))" ]] || {
+            config_error "server '%s': '%s' must be a nonnegative decimal integer in range" "$id" archive_weekly_keep
+            return 1
+        }
+
         retry_count=$(resolve_value "$id" retry_count)
         is_nonnegative_integer "$retry_count" || {
             config_error "server '%s': retry_count must be a nonnegative decimal integer" "$id"
@@ -1076,7 +1084,7 @@ print_resolved_config() {
         printf '[server:%s]\n' "$id"
         printf 'host=%s\n' "$(resolve_value "$id" host)"
         printf 'name=%s\n' "$(resolve_value "$id" name)"
-        for key in scheduled_sync_enabled port user key_file rsync_timeout_seconds retry_count retry_delays_seconds owner archive_recent_keep archive_monthly_keep min_free_space_mb min_free_inodes; do
+        for key in scheduled_sync_enabled port user key_file rsync_timeout_seconds retry_count retry_delays_seconds owner archive_daily_keep archive_weekly_keep archive_monthly_keep min_free_space_mb min_free_inodes; do
             printf '%s=%s\n' "$key" "$(resolve_value "$id" "$key")"
         done
         printf 'destination=%s\n' "$(resolved_destination "$id")"
@@ -1219,13 +1227,14 @@ managed_archive_candidate() {
     local local_name=$1
     local destination=$2
     local path=$3
-    local canonical_destination canonical_parent basename
+    local canonical_destination canonical_parent parent basename
 
     [[ -f "$path" && ! -L "$path" ]] || return 1
-    canonical_destination=$(canonical_path "$destination") || return 1
-    canonical_parent=$(canonical_path "$(dirname -- "$path")") || return 1
+    canonical_destination=$(canonical_path "$destination") || return 2
+    parent=$(dirname -- "$path") || return 2
+    canonical_parent=$(canonical_path "$parent") || return 2
     [[ "$canonical_parent" == "$canonical_destination" ]] || return 1
-    basename=$(basename -- "$path")
+    basename=${path##*/}
     archive_name_matches "$local_name" "$basename"
 }
 
@@ -1293,23 +1302,24 @@ select_retained_archives() {
     local destination=$3
     local reference_epoch=$4
     local output_name=$5
-    local -n output=$output_name
-    local index_file temp_sorted epoch stored_month sha path month month_start index recent_keep monthly_keep canonical
-    local recent_count=0
-    local -A allowed_months=() selected_months=() seen_paths=()
+    local candidates_name=$6
+    local -n output=$output_name selected_candidates=$candidates_name
+    local index_file temp_sorted epoch stored_month sha path canonical rc
+    local daily_keep weekly_keep monthly_keep
+    local periods day week current_week current_month
+    local -A selected_days=() selected_weeks=() selected_months=() seen_paths=()
 
     output=()
+    selected_candidates=()
     index_file="$ARCHIVE_INDEX_DIR/$id.list"
     [[ -f "$index_file" ]] || return 0
     validate_archive_index "$index_file" || return 1
 
-    recent_keep=$(resolve_value "$id" archive_recent_keep)
+    daily_keep=$(resolve_value "$id" archive_daily_keep)
+    weekly_keep=$(resolve_value "$id" archive_weekly_keep)
     monthly_keep=$(resolve_value "$id" archive_monthly_keep)
-    month_start=$(date -d "@$reference_epoch" +%Y-%m-01) || return 1
-    for ((index = 0; index < monthly_keep; index++)); do
-        month=$(date -d "$month_start -$index months" +%Y-%m) || return 1
-        allowed_months[$month]=1
-    done
+    periods=$(date -d "@$reference_epoch" '+%G-%V|%Y-%m') || return 1
+    IFS='|' read -r current_week current_month <<<"$periods"
 
     make_temp_file temp_sorted "$TMP_DIR/retention.${id}.XXXXXX" || return 1
     run_with_timeout "$LOCAL_COMMAND_TIMEOUT_SECONDS" "$SORT_BIN" -t '|' -k1,1nr "$index_file" >"$temp_sorted" || {
@@ -1318,26 +1328,42 @@ select_retained_archives() {
     }
 
     while IFS='|' read -r epoch stored_month sha path; do
-        managed_archive_candidate "$local_name" "$destination" "$path" || continue
+        rc=0
+        managed_archive_candidate "$local_name" "$destination" "$path" || rc=$?
+        if (( rc == 1 )); then
+            continue
+        elif (( rc != 0 )); then
+            discard_temp_file "$temp_sorted"
+            return 1
+        fi
         canonical=$(canonical_path "$path") || {
             discard_temp_file "$temp_sorted"
             return 1
         }
+        selected_candidates[$path]=$canonical
         [[ -z "${seen_paths[$canonical]+x}" ]] || continue
         seen_paths[$canonical]=1
 
-        if (( recent_count < recent_keep )); then
-            output[$path]=1
-            recent_count=$((recent_count + 1))
+        if (( epoch > reference_epoch )); then
+            output[$canonical]=1
+            continue
         fi
-
-        month=$(date -d "@$epoch" +%Y-%m) || {
+        periods=$(date -d "@$epoch" '+%F|%G-%V') || {
             discard_temp_file "$temp_sorted"
             return 1
         }
-        if [[ -n "${allowed_months[$month]+x}" && -z "${selected_months[$month]+x}" ]]; then
-            output[$path]=1
-            selected_months[$month]=1
+        IFS='|' read -r day week <<<"$periods"
+        if (( ${#selected_days[@]} < daily_keep )) && [[ -z "${selected_days[$day]+x}" ]]; then
+            selected_days[$day]=1
+            output[$canonical]=1
+        fi
+        if (( ${#selected_weeks[@]} < weekly_keep )) && [[ "$week" < "$current_week" && -z "${selected_weeks[$week]+x}" ]]; then
+            selected_weeks[$week]=1
+            output[$canonical]=1
+        fi
+        if (( ${#selected_months[@]} < monthly_keep )) && [[ "$stored_month" < "$current_month" && -z "${selected_months[$stored_month]+x}" ]]; then
+            selected_months[$stored_month]=1
+            output[$canonical]=1
         fi
     done <"$temp_sorted"
 
@@ -1350,8 +1376,8 @@ cleanup_archives() {
     local destination=$3
     local newly_verified_archive=$4
     local reference_epoch=${5:-$(date +%s)}
-    local index_file temp_file delete_file epoch month sha path delete_failed=0
-    local -A keep=()
+    local index_file temp_file delete_file epoch month sha path canonical delete_failed=0
+    local -A keep=() candidates=() deleted=()
 
     [[ -n "$newly_verified_archive" ]] || return 0
     [[ -f "$newly_verified_archive" && ! -L "$newly_verified_archive" ]] || return 0
@@ -1359,28 +1385,24 @@ cleanup_archives() {
     index_file="$ARCHIVE_INDEX_DIR/$id.list"
     validate_archive_index "$index_file" || return 1
     index_contains_path "$index_file" "$newly_verified_archive" || return 0
-    select_retained_archives "$id" "$local_name" "$destination" "$reference_epoch" keep || return 1
+    select_retained_archives "$id" "$local_name" "$destination" "$reference_epoch" keep candidates || return 1
+    canonical=${candidates[$newly_verified_archive]-}
+    [[ -n "$canonical" ]] || return 1
+    keep[$canonical]=1
 
     make_temp_file temp_file "$ARCHIVE_INDEX_DIR/.${id}.cleanup.XXXXXX" || return 1
     make_temp_file delete_file "$TMP_DIR/archive-delete.${id}.XXXXXX" || {
         discard_temp_file "$temp_file"
         return 1
     }
-    while IFS='|' read -r epoch month sha path; do
-        if managed_archive_candidate "$local_name" "$destination" "$path"; then
-            if [[ -n "${keep[$path]+x}" ]]; then
-                printf '%s|%s|%s|%s\n' "$epoch" "$month" "$sha" "$path" >>"$temp_file" || {
-                    discard_temp_file "$temp_file"
-                    discard_temp_file "$delete_file"
-                    return 1
-                }
-            else
-                printf '%s|%s|%s|%s\n' "$epoch" "$month" "$sha" "$path" >>"$delete_file" || {
-                    discard_temp_file "$temp_file"
-                    discard_temp_file "$delete_file"
-                    return 1
-                }
-            fi
+    while IFS='|' read -r epoch month sha path || [[ -n "$path" ]]; do
+        canonical=${candidates[$path]-}
+        if [[ -n "$canonical" && -z "${keep[$canonical]+x}" ]]; then
+            printf '%s|%s|%s|%s\n' "$epoch" "$month" "$sha" "$path" >>"$delete_file" || {
+                discard_temp_file "$temp_file"
+                discard_temp_file "$delete_file"
+                return 1
+            }
         else
             printf '%s|%s|%s|%s\n' "$epoch" "$month" "$sha" "$path" >>"$temp_file" || {
                 discard_temp_file "$temp_file"
@@ -1397,8 +1419,11 @@ cleanup_archives() {
     }
 
     while IFS='|' read -r epoch month sha path; do
-        if run_with_timeout "$LOCAL_COMMAND_TIMEOUT_SECONDS" "$RM_BIN" -f -- "$path"; then
-            :
+        canonical=${candidates[$path]}
+        [[ -z "${deleted[$canonical]+x}" ]] || continue
+        if managed_archive_candidate "$local_name" "$destination" "$path" &&
+            run_with_timeout "$LOCAL_COMMAND_TIMEOUT_SECONDS" "$RM_BIN" -f -- "$path"; then
+            deleted[$canonical]=1
         else
             # Archive commands capture this diagnostic as persisted RAW OUTPUT.
             # Keep it canonical; the terminal summary is localized separately.
