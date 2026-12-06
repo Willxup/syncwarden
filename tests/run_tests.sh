@@ -1001,11 +1001,12 @@ create_indexed_archive() {
     local local_name=$2
     local when=$3
     local destination=$4
+    local suffix=${5:-.zip}
     local index_file="$ARCHIVE_INDEX_DIR/$id.list"
     local epoch month basename path
     epoch=$(date -d "$when" +%s)
     month=$(date -d "@$epoch" +%Y-%m)
-    basename=$(archive_basename "$local_name" "$epoch")
+    basename=$(archive_basename "$local_name" "$epoch" "$suffix")
     path="$destination/$basename"
     printf 'archive %s\n' "$when" >"$path"
     printf '%s|%s|sha-%s|%s\n' "$epoch" "$month" "$epoch" "$path" >>"$index_file"
@@ -1222,6 +1223,7 @@ prepare_archive_test() {
     ensure_home_layout
     load_and_validate "$FIXTURE_DIR/base.conf"
     SERVER_VALUES['sample-server:destination']=$destination
+    SERVER_SOURCES['sample-server:0']='/srv/data'
     SERVER_VALUES['sample-server:min_free_space_mb']='1'
     SERVER_VALUES['sample-server:min_free_inodes']='1'
     ZIP_BIN="$TEST_DIR/fakes/zip"
@@ -1233,7 +1235,7 @@ prepare_archive_test() {
 }
 
 test_archive_skips_missing_local_mirror() {
-    local tmp destination deadline rc
+    local tmp destination rc
     tmp=$(make_temp_dir)
     destination="$tmp/payload"
     mkdir -p "$destination"
@@ -1241,8 +1243,7 @@ test_archive_skips_missing_local_mirror() {
         fail 'archive fixture loads for missing mirror test'
         return
     }
-    deadline=$(( $(date +%s) + 300 ))
-    archive_source sample-server '/srv/data' "$deadline"
+    archive_server sample-server
     rc=$?
     assert_eq '0' "$rc" 'missing first-sync mirror is a safe archive skip'
     assert_eq 'SKIPPED_NO_MIRROR' "${LAST_ARCHIVE_STATUS-}" 'archive skip reason is explicit'
@@ -1250,7 +1251,7 @@ test_archive_skips_missing_local_mirror() {
 }
 
 test_archive_success_is_verified_indexed_and_atomic() {
-    local tmp destination deadline rc final index_content
+    local tmp destination rc final index_content
     tmp=$(make_temp_dir)
     destination="$tmp/payload"
     mkdir -p "$destination/data"
@@ -1261,8 +1262,7 @@ test_archive_success_is_verified_indexed_and_atomic() {
     }
     FAKE_ZIP_MODE=success
     export FAKE_ZIP_MODE
-    deadline=$(( $(date +%s) + 300 ))
-    archive_source sample-server '/srv/data' "$deadline"
+    archive_server sample-server
     rc=$?
     final="$destination/data-2026-07-11_13-00-01.zip"
     assert_eq '0' "$rc" 'successful archive returns zero'
@@ -1275,7 +1275,7 @@ test_archive_success_is_verified_indexed_and_atomic() {
 }
 
 test_archive_creation_failure_leaves_no_artifact_or_index() {
-    local tmp destination deadline rc
+    local tmp destination rc
     tmp=$(make_temp_dir)
     destination="$tmp/payload"
     mkdir -p "$destination/data"
@@ -1286,8 +1286,7 @@ test_archive_creation_failure_leaves_no_artifact_or_index() {
     }
     FAKE_ZIP_MODE=create-fail
     export FAKE_ZIP_MODE
-    deadline=$(( $(date +%s) + 300 ))
-    archive_source sample-server '/srv/data' "$deadline" >/dev/null 2>&1
+    archive_server sample-server >/dev/null 2>&1
     rc=$?
     if (( rc != 0 )); then
         pass 'archive creation failure returns non-zero'
@@ -1300,7 +1299,7 @@ test_archive_creation_failure_leaves_no_artifact_or_index() {
 }
 
 test_archive_verification_failure_leaves_no_artifact_or_index() {
-    local tmp destination deadline rc
+    local tmp destination rc
     tmp=$(make_temp_dir)
     destination="$tmp/payload"
     mkdir -p "$destination/data"
@@ -1311,8 +1310,7 @@ test_archive_verification_failure_leaves_no_artifact_or_index() {
     }
     FAKE_ZIP_MODE=verify-fail
     export FAKE_ZIP_MODE
-    deadline=$(( $(date +%s) + 300 ))
-    archive_source sample-server '/srv/data' "$deadline" >/dev/null 2>&1
+    archive_server sample-server >/dev/null 2>&1
     rc=$?
     if (( rc != 0 )); then
         pass 'archive verification failure returns non-zero'
@@ -1325,7 +1323,7 @@ test_archive_verification_failure_leaves_no_artifact_or_index() {
 }
 
 test_archive_same_second_collision_never_overwrites() {
-    local tmp destination deadline existing new_path
+    local tmp destination existing new_path
     tmp=$(make_temp_dir)
     destination="$tmp/payload"
     mkdir -p "$destination/data"
@@ -1338,15 +1336,14 @@ test_archive_same_second_collision_never_overwrites() {
     }
     FAKE_ZIP_MODE=success
     export FAKE_ZIP_MODE
-    deadline=$(( $(date +%s) + 300 ))
-    archive_source sample-server '/srv/data' "$deadline"
+    archive_server sample-server
     new_path="$destination/data-2026-07-11_13-00-02.zip"
     assert_contains 'manual existing archive' "$(<"$existing")" 'existing same-second file is not overwritten'
     assert_file_exists "$new_path" 'collision advances to a unique second'
 }
 
 test_archive_promotion_collision_never_overwrites() {
-    local tmp destination deadline first_path second_path index_content
+    local tmp destination first_path second_path index_content
     tmp=$(make_temp_dir)
     destination="$tmp/payload"
     mkdir -p "$destination/data"
@@ -1361,9 +1358,8 @@ test_archive_promotion_collision_never_overwrites() {
     FAKE_ZIP_COLLISION_PATH=$first_path
     FAKE_ZIP_COLLISION_CONTENT='manual collision'
     export FAKE_ZIP_MODE FAKE_ZIP_COLLISION_PATH FAKE_ZIP_COLLISION_CONTENT
-    deadline=$(( $(date +%s) + 300 ))
 
-    archive_source sample-server '/srv/data' "$deadline" >/dev/null 2>&1
+    archive_server sample-server >/dev/null 2>&1
     assert_eq 'manual collision' "$(<"$first_path")" 'promotion never overwrites a raced final file'
     assert_file_exists "$second_path" 'verified ZIP is promoted under the next timestamp'
     index_content=$(<"$ARCHIVE_INDEX_DIR/sample-server.list")
@@ -1374,7 +1370,7 @@ test_archive_promotion_collision_never_overwrites() {
 }
 
 test_real_zip_stores_symlink_without_following_target() {
-    local tmp destination deadline final listing real_zip fake_zip
+    local tmp destination final listing real_zip fake_zip
     real_zip=$(command -v zip 2>/dev/null || true)
     fake_zip=$(readlink -f -- "$TEST_DIR/fakes/zip")
     if [[ -z "$real_zip" || "$(readlink -f -- "$real_zip")" == "$fake_zip" ]]; then
@@ -1392,16 +1388,55 @@ test_real_zip_stores_symlink_without_following_target() {
     }
     ZIP_BIN=$real_zip
     SERVER_VALUES['sample-server:owner']='backup:backup'
-    deadline=$(( $(date +%s) + 300 ))
-    archive_source sample-server '/srv/data' "$deadline" >/dev/null 2>&1
+    archive_server sample-server >/dev/null 2>&1
     final="$destination/data-2026-07-11_13-00-01.zip"
     listing=$("$real_zip" -sf "$final" 2>&1)
     assert_contains 'data/outside-link' "$listing" 'real ZIP stores the mirror symlink entry'
     assert_not_contains 'data/outside-link/secret.txt' "$listing" 'real ZIP does not follow a mirror symlink outside the mirror'
 }
 
+test_real_zip_combines_mirrors_and_rotates_server_archives() {
+    local tmp destination real_zip old_split old_combined backup_day final listing index
+    real_zip=$(command -v zip 2>/dev/null) || {
+        skip 'real Info-ZIP zip is unavailable for combined archive verification'
+        return
+    }
+    tmp=$(make_temp_dir)
+    destination="$tmp/payload"
+    mkdir -p "$destination/data" "$destination/sample-server" "$destination/unrelated"
+    printf 'application settings\n' >"$destination/data/.settings"
+    printf 'database payload\n' >"$destination/sample-server/database.sql"
+    printf 'exclude this file\n' >"$destination/unrelated/notes.txt"
+    prepare_archive_test "$tmp/home" "$destination" || {
+        fail 'combined archive fixture loads'
+        return
+    }
+    SERVER_SOURCES['sample-server:1']='/var/lib/sample-server'
+    SERVER_SOURCE_COUNT['sample-server']=2
+    ZIP_BIN=$real_zip
+    old_split=$(create_indexed_archive sample-server sample-server '2026-01-31 05:00:01 +0000' "$destination")
+    old_combined=$(create_indexed_archive sample-server sample-server '2026-01-31 05:00:01 +0000' "$destination" .server.zip)
+    for backup_day in 2026-04-30 2026-05-31 2026-06-07 2026-06-14 2026-06-21 2026-06-28; do
+        create_indexed_archive sample-server sample-server "$backup_day 05:00:01 +0000" "$destination" .server.zip >/dev/null
+    done
+
+    archive_server sample-server
+    assert_eq '0' "$?" 'two mirrors are archived successfully together'
+    final="$destination/sample-server-2026-07-11_13-00-01.server.zip"
+    assert_file_exists "$final" 'the server-level archive uses the server ID and suffix'
+    listing=$("$real_zip" -sf "$final" 2>&1)
+    assert_contains 'data/.settings' "$listing" 'combined ZIP preserves the first mirror and its hidden files'
+    assert_contains 'sample-server/database.sql' "$listing" 'combined ZIP preserves the second mirror'
+    assert_not_contains 'unrelated/' "$listing" 'combined ZIP only includes configured mirrors'
+    assert_file_not_exists "$old_combined" 'retention rotates the expired combined ZIP'
+    assert_file_exists "$old_split" 'retention preserves an older split ZIP with the same prefix'
+    index="$ARCHIVE_INDEX_DIR/sample-server.list"
+    assert_eq '1' "$(grep -Fc -- "$final" "$index")" 'both inputs share one new index entry'
+    assert_contains "$old_split" "$(<"$index")" 'the historical split ZIP remains indexed'
+}
+
 test_archive_refuses_low_free_space_before_zip() {
-    local tmp destination deadline rc
+    local tmp destination rc
     tmp=$(make_temp_dir)
     destination="$tmp/payload"
     mkdir -p "$destination/data"
@@ -1416,8 +1451,7 @@ test_archive_refuses_low_free_space_before_zip() {
     FAKE_DF_AVAILABLE_INODES=50000
     FAKE_ZIP_ARGS_FILE="$tmp/zip-args"
     export FAKE_DF_AVAILABLE_MB FAKE_DF_AVAILABLE_INODES FAKE_ZIP_ARGS_FILE
-    deadline=$(( $(date +%s) + 300 ))
-    archive_source sample-server '/srv/data' "$deadline" >/dev/null 2>&1
+    archive_server sample-server >/dev/null 2>&1
     rc=$?
     if (( rc != 0 )); then pass 'archive refuses insufficient free space'; else fail 'archive must not run below free-space threshold'; fi
     assert_eq 'FAILED_LOW_FREE_SPACE' "${LAST_ARCHIVE_STATUS-}" 'archive capacity failure is classified explicitly'
@@ -1486,7 +1520,7 @@ test_archive_checksum_has_an_independent_command_timeout() {
     mkdir -p "$destination/data"
     printf 'payload\n' >"$destination/data/file.txt"
     prepare_archive_test "$tmp/home" "$destination" || {
-        fail 'archive checksum deadline fixture loads'
+        fail 'archive checksum fixture loads'
         return
     }
     FAKE_ZIP_MODE=success
@@ -1497,7 +1531,7 @@ test_archive_checksum_has_an_independent_command_timeout() {
     original_timeout=$ARCHIVE_CHECKSUM_TIMEOUT_SECONDS
     ARCHIVE_CHECKSUM_TIMEOUT_SECONDS=1
     started=$(date +%s)
-    archive_source sample-server '/srv/data' >/dev/null 2>&1
+    archive_server sample-server >/dev/null 2>&1
     rc=$?
     elapsed=$(( $(date +%s) - started ))
     ARCHIVE_CHECKSUM_TIMEOUT_SECONDS=$original_timeout
@@ -1514,6 +1548,7 @@ run_archive_suite() {
     test_archive_same_second_collision_never_overwrites
     test_archive_promotion_collision_never_overwrites
     test_real_zip_stores_symlink_without_following_target
+    test_real_zip_combines_mirrors_and_rotates_server_archives
     test_archive_refuses_low_free_space_before_zip
     test_unified_temp_registry_removes_all_registered_files
     test_failure_body_consumes_registered_output_in_parent_shell
@@ -2263,7 +2298,7 @@ test_multisource_failure_reason_has_priority_over_later_warning() {
     unset FAKE_RSYNC_MODE_SEQUENCE FAKE_RSYNC_OUTPUT_2 FAKE_RSYNC_STATE_FILE
 }
 
-test_archive_only_failure_has_priority_over_later_warning() {
+test_archive_only_reports_server_archive_failure() {
     local tmp config payload rc status_content
     tmp=$(make_temp_dir)
     config="$tmp/orchestration.conf"
@@ -2271,7 +2306,7 @@ test_archive_only_failure_has_priority_over_later_warning() {
     mkdir -p "$payload"
     write_orchestration_config "$config" "$payload"
     prepare_orchestration_test "$tmp/home" "$config" || {
-        fail 'archive-only priority fixture loads'
+        fail 'archive-only failure fixture loads'
         return
     }
     SERVER_SOURCES['one:0']='/first'
@@ -2279,24 +2314,17 @@ test_archive_only_failure_has_priority_over_later_warning() {
     SERVER_SOURCE_COUNT['one']=2
 
     (
-        archive_call=0
-        archive_source() {
-            archive_call=$((archive_call + 1))
-            if (( archive_call == 1 )); then
-                LAST_ARCHIVE_STATUS='FAILED_CREATE'
-                LAST_COMMAND_OUTPUT=''
-                return 1
-            fi
-            LAST_ARCHIVE_STATUS='WARNING_CLEANUP'
+        archive_server() {
+            LAST_ARCHIVE_STATUS='FAILED_CREATE'
             LAST_COMMAND_OUTPUT=''
-            return 2
+            return 1
         }
         run_archive_only one >/dev/null 2>&1
     )
     rc=$?
-    assert_eq '1' "$rc" 'archive-only failure followed by warning returns failure'
+    assert_eq '1' "$rc" 'archive-only returns server-level archive failure'
     status_content=$(<"$LAST_STATUS_DIR/one.status")
-    assert_contains 'status=FAILED' "$status_content" 'archive-only status preserves failure precedence'
+    assert_contains 'status=FAILED' "$status_content" 'archive-only writes failed status'
     assert_contains 'reason=FAILED_CREATE' "$status_content" 'archive-only reason preserves the failure cause'
 }
 
@@ -2403,7 +2431,7 @@ test_batch_fails_if_success_or_warning_log_cannot_be_persisted() {
     unset FAKE_RSYNC_OUTPUT SYNCWARDEN_NOW_EPOCH
 }
 
-test_archive_only_fails_if_log_cannot_be_persisted_and_formats_sources_separately() {
+test_archive_only_logs_one_archive_and_reports_log_write_failure() {
     local tmp config payload rc ok_lines status_content content output
     tmp=$(make_temp_dir)
     config="$tmp/orchestration.conf"
@@ -2419,9 +2447,10 @@ test_archive_only_fails_if_log_cannot_be_persisted_and_formats_sources_separatel
     SERVER_SOURCE_COUNT['one']=2
 
     (
-        archive_source() {
+        archive_server() {
             LAST_ARCHIVE_STATUS='SUCCESS'
             LAST_COMMAND_OUTPUT=''
+            LAST_SOURCE_NAME=''
             return 0
         }
         run_archive_only one >/dev/null 2>&1
@@ -2429,10 +2458,9 @@ test_archive_only_fails_if_log_cannot_be_persisted_and_formats_sources_separatel
     rc=$?
     assert_eq '0' "$rc" 'archive-only multi-source success returns zero'
     ok_lines=$(grep -c '^\[OK\]' "$SUCCESS_LOG")
-    assert_eq '2' "$ok_lines" 'archive-only renders each source result on its own line'
+    assert_eq '1' "$ok_lines" 'archive-only renders one result for the whole server'
     content=$(<"$SUCCESS_LOG")
-    assert_contains 'source=first' "$content" 'archive-only identifies the first source'
-    assert_contains 'source=second' "$content" 'archive-only identifies the second source'
+    assert_contains 'archive=SUCCESS' "$content" 'archive-only logs the server archive status'
 
     configure_home_paths "$tmp/broken-log-home"
     ensure_home_layout
@@ -2443,7 +2471,7 @@ test_archive_only_fails_if_log_cannot_be_persisted_and_formats_sources_separatel
     mkdir -- "$SUCCESS_LOG"
     output=$(
       (
-        archive_source() {
+        archive_server() {
             LAST_ARCHIVE_STATUS='SUCCESS'
             LAST_COMMAND_OUTPUT=''
             return 0
@@ -2466,13 +2494,15 @@ test_archive_failure_blocks_only_that_server_sync() {
     tmp=$(make_temp_dir)
     config="$tmp/orchestration.conf"
     payload="$tmp/payload"
-    mkdir -p "$payload/one/data"
+    mkdir -p "$payload/one/data" "$payload/one/second"
     printf 'existing mirror\n' >"$payload/one/data/file.txt"
     write_orchestration_config "$config" "$payload"
     prepare_orchestration_test "$tmp/home" "$config" || {
         fail 'archive-block fixture loads'
         return
     }
+    SERVER_SOURCES['one:1']='/srv/second'
+    SERVER_SOURCE_COUNT['one']=2
 
     unset FAKE_SSH_FAIL_HOST FAKE_SSH_FAIL_MODE
     FAKE_SSH_MODE=success
@@ -2642,7 +2672,7 @@ test_archive_only_status_is_not_applicable() {
     write_orchestration_config "$config" "$payload"
     prepare_orchestration_test "$tmp/home" "$config" || return
     (
-        archive_source() { LAST_ARCHIVE_STATUS='SUCCESS'; LAST_COMMAND_OUTPUT=''; return 0; }
+        archive_server() { LAST_ARCHIVE_STATUS='SUCCESS'; LAST_COMMAND_OUTPUT=''; return 0; }
         run_archive_only one >/dev/null
     )
     rc=$?
@@ -2654,15 +2684,17 @@ test_archive_only_status_is_not_applicable() {
 
 test_multisource_aggregate_and_failed_source_attribution() {
     local tmp config payload content rc
+    local FAKE_ZIP_MODE=success
     tmp=$(make_temp_dir)
     config="$tmp/orchestration.conf"
     payload="$tmp/payload"
-    mkdir -p "$payload"
+    mkdir -p "$payload/one/first" "$payload/one/second"
     write_orchestration_config "$config" "$payload"
     prepare_orchestration_test "$tmp/home" "$config" || return
     SERVER_SOURCES['one:0']='/first'
     SERVER_SOURCES['one:1']='/second'
     SERVER_SOURCE_COUNT['one']=2
+    export FAKE_ZIP_MODE
     SYNCWARDEN_NOW_EPOCH=$(date -d '2026-07-12 09:00:00 +0000' +%s)
     FAKE_SSH_MODE=success
     FAKE_RSYNC_MODE_SEQUENCE='success,fail23'
@@ -2675,6 +2707,8 @@ test_multisource_aggregate_and_failed_source_attribution() {
     rc=$?
     content=$(<"$FAILURE_LOG")
     assert_eq '1' "$rc" 'one failed source fails the server'
+    assert_file_exists "$payload/one/one-2026-07-12_09-00-00.server.zip" 'sync creates a combined ZIP before rsync'
+    assert_eq '1' "$(wc -l <"$ARCHIVE_INDEX_DIR/one.list" | tr -d ' ')" 'pre-sync combined archive is indexed once'
     assert_contains 'Source          : second' "$content" 'failure identifies the failed local source name'
     assert_contains 'Changes         : 2' "$content" 'server summary aggregates both source attempts'
     assert_contains 'Rsync Attempts  : 2' "$content" 'server summary totals rsync invocations across sources'
@@ -2720,12 +2754,12 @@ run_orchestration_suite() {
     test_batch_continues_after_rsync_io_timeout
     test_batch_exit_codes_success_and_warning
     test_multisource_failure_reason_has_priority_over_later_warning
-    test_archive_only_failure_has_priority_over_later_warning
+    test_archive_only_reports_server_archive_failure
     test_successful_sync_fails_if_last_status_cannot_be_persisted
     test_last_status_chmod_failure_never_promotes
     test_schedule_state_chmod_failure_never_promotes
     test_batch_fails_if_success_or_warning_log_cannot_be_persisted
-    test_archive_only_fails_if_log_cannot_be_persisted_and_formats_sources_separately
+    test_archive_only_logs_one_archive_and_reports_log_write_failure
     test_archive_failure_blocks_only_that_server_sync
     test_first_sync_without_mirror_proceeds
     test_scheduled_hour_matching
@@ -3061,9 +3095,14 @@ test_archive_only_cli_writes_styled_log_and_status() {
     tmp=$(make_temp_dir)
     config="$tmp/integration.conf"
     payload="$tmp/payload"
-    mkdir -p "$payload/one/data"
+    mkdir -p "$payload/one/data" "$payload/one/second"
     printf 'mirror payload\n' >"$payload/one/data/file.txt"
-    write_orchestration_config "$config" "$payload"
+    write_external_contract_config "$config" "[server:one]
+host=one.example
+destination=$payload/one
+source=/srv/data
+source=/srv/second"
+    replace_config_value "$config" owner backup:backup
 
     FAKE_ZIP_MODE=success
     SYNCWARDEN_NOW_EPOCH=$(date -d '2026-07-11 18:42:16 +0000' +%s)
@@ -3072,6 +3111,8 @@ test_archive_only_cli_writes_styled_log_and_status() {
     rc=$?
     assert_eq '0' "$rc" 'archive-only CLI succeeds'
     assert_contains "${1:-SUMMARY}" "$output" 'archive-only displays the requested language summary'
+    assert_file_exists "$payload/one/one-2026-07-11_18-42-16.server.zip" 'archive-only CLI creates the combined server ZIP'
+    assert_eq '1' "$(wc -l <"$tmp/home/state/archive-index/one.list" | tr -d ' ')" 'archive-only CLI adds a single index record'
     success_content=$(<"$tmp/home/logs/success-2026-07.log")
     assert_contains 'ARCHIVE ONLY' "$success_content" 'archive-only success is logged with its mode'
     assert_contains '================================================================================' "$success_content" 'archive-only log has visible separators'
